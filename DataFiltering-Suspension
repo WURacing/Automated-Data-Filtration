@@ -1,0 +1,314 @@
+const CONFIG = {
+  unfiltered_data_folder: "1P8x6QeDTl9LHSF4Jt4JKp7XplFfcXoqy",  
+  filtered_data_folder: "1FUT9PWmBIP2GrXHTHMVHb9LFhUGSLpil",
+  speed: 1,
+  skiprows: 14
+};
+
+
+function processNewCSVFiles() {
+
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(1000)) {
+    console.log("Another execution is running.");
+    return;
+  }
+
+  try {
+
+    const inputFolder = DriveApp.getFolderById(
+      CONFIG.unfiltered_data_folder
+    );
+
+    const outputFolder = DriveApp.getFolderById(
+      CONFIG.filtered_data_folder
+    );
+
+    const files = inputFolder.getFiles();
+
+    const props = PropertiesService
+      .getScriptProperties();
+
+    while (files.hasNext()) {
+
+      const file = files.next();
+
+      const fileName = file.getName();
+
+
+      if (!fileName.toLowerCase().endsWith(".csv")) {
+        continue;
+      }
+
+      const fileId = file.getId();
+
+      const processedKey = "processed_" + fileId;
+
+    
+      if (props.getProperty(processedKey) === "done") {
+        console.log("Already processed: " + fileName);
+        continue;
+      }
+
+      try {
+
+        console.log("Processing: " + fileName);
+
+        const csvText = file.getBlob()
+          .getDataAsString("UTF-8")
+          .replace(/^\uFEFF/, "");
+
+        const rows = Utilities.parseCsv(csvText);
+
+        const data = rows.slice(CONFIG.skiprows);
+
+        if (data.length < 6) {
+          throw new Error(
+            "CSV does not contain expected AiM data."
+          );
+        }
+
+
+        const headers = data[0].map(
+          header => String(header).trim()
+        );
+
+
+        const speedIndex = headers.indexOf("GPS Speed");
+
+        if (speedIndex === -1) {
+          throw new Error(
+            "GPS Speed column was not found."
+          );
+        }
+
+        console.log(
+          "GPS Speed column index: " + speedIndex
+        );
+
+
+        const measurements = rows.slice(19);
+
+        console.log(
+          "Original measurement rows: " +
+          measurements.length
+        );
+
+
+        const filteredRows = measurements.filter(row => {
+
+ 
+          if (row.length !== headers.length) {
+            return false;
+          }
+
+          const rawSpeed = String(
+            row[speedIndex] ?? ""
+          ).trim();
+
+          if (rawSpeed === "") {
+            return false;
+          }
+
+          const speed = Number(rawSpeed);
+
+          if (!Number.isFinite(speed)) {
+            return false;
+          }
+
+          return speed > CONFIG.speed;
+
+        });
+
+        console.log(
+          "Filtered measurement rows: " +
+          filteredRows.length
+        );
+
+        if (filteredRows.length === 0) {
+          throw new Error(
+            "No measurements satisfy GPS Speed > 1."
+          );
+        }
+
+       
+        const outputRows = [
+          headers,
+          ...filteredRows
+        ];
+       
+        const outputText = outputRows
+          .map(row => row.map(escapeCSV).join(","))
+          .join("\r\n");
+
+        const outputName = fileName.replace(
+          /\.csv$/i,
+          "_filtered.csv"
+        );
+
+
+        const outputFile = outputFolder.createFile(
+          outputName,
+          outputText,
+          MimeType.CSV
+        );
+
+        console.log(
+          "Filtered CSV saved: " +
+          outputFile.getUrl()
+        );
+
+
+        props.setProperty(processedKey, "done");
+
+
+        const message =
+          "🏎️ *FSAE Testing Data Ready!*\n\n" +
+          "*Original file:* " + fileName + "\n" +
+          "*Rows retained:* " +
+          filteredRows.length + "\n" +
+          "*Filter:* GPS Speed > " +
+          CONFIG.speed + " mph\n\n" +
+          "*Filtered CSV:*\n" +
+          outputFile.getUrl();
+
+        try {
+          sendSlackNotification(message);
+
+          console.log(
+            "Slack notification sent successfully."
+          );
+
+        } catch (slackError) {
+
+          console.error(
+            "Slack notification failed: " +
+            slackError.message
+          );
+
+        }
+
+      } catch (error) {
+
+        console.error(
+          "Error processing " +
+          fileName + ": " +
+          error.message
+        );
+
+      }
+
+    }
+
+  } finally {
+
+    lock.releaseLock();
+
+  }
+
+}
+
+
+
+function escapeCSV(value) {
+
+  const str = String(value ?? "");
+
+  if (/[",\r\n]/.test(str)) {
+
+    return '"' +
+      str.replace(/"/g, '""') +
+      '"';
+
+  }
+
+  return str;
+
+}
+
+
+
+function sendSlackNotification(message) {
+
+
+  const webhookUrl = PropertiesService
+    .getScriptProperties()
+    .getProperty("SLACK_WEBHOOK_URL");
+
+  if (!webhookUrl) {
+
+    throw new Error(
+      "SLACK_WEBHOOK_URL is not configured."
+    );
+
+  }
+
+  const payload = {
+    text: message
+  };
+
+  const response = UrlFetchApp.fetch(
+    webhookUrl,
+    {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    }
+  );
+
+  if (response.getResponseCode() !== 200) {
+
+    throw new Error(
+      "Slack returned error: " +
+      response.getContentText()
+    );
+
+  }
+
+}
+
+
+function testSlackConnection() {
+
+  sendSlackNotification(
+    "FSAE Data Processing Bot is connected"
+  );
+
+  console.log(
+    "test completed."
+  );
+
+}
+
+
+function setupTrigger() {
+
+  const functionName = "processNewCSVFiles";
+
+
+  const triggers = ScriptApp.getProjectTriggers();
+
+  triggers.forEach(trigger => {
+
+    if (
+      trigger.getHandlerFunction() === functionName
+    ) {
+
+      ScriptApp.deleteTrigger(trigger);
+
+    }
+
+  });
+
+  ScriptApp.newTrigger(functionName)
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+
+  console.log(
+    "Automatic FSAE CSV trigger installed."
+  );
+
+}
