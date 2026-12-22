@@ -1,0 +1,201 @@
+const CUSTOM_CONFIG = Object.freeze({
+  inputFolderId: "1P8x6QeDTl9LHSF4Jt4JKp7XplFfcXoqy",
+  outputFolderId: "1FUT9PWmBIP2GrXHTHMVHb9LFhUGSLpil",
+  minSpeedMph: 1,
+  headerIndex: 14,
+  unitsIndex: 16,
+  firstMeasurementIndex: 19,
+  maxFilters: 10
+});
+
+function doPost(e) {
+  let authorized = false;
+  try {
+    const request = JSON.parse(e.postData.contents);
+    verifyBridgeRequest_(request);
+    authorized = true;
+    const data = JSON.parse(request.payload);
+    switch (data.action) {
+      case "list": return customJson_({ok: true, files: listInputCsvs_()});
+      case "schema": {
+        const file = inputCsv_(data.fileId);
+        const csv = readAimCsv_(file);
+        return customJson_({
+          ok: true,
+          file: {id: file.getId(), name: file.getName()},
+          channels: csv.headers.map((name, i) => ({name, unit: csv.units[i]}))
+        });
+      }
+      case "filter": {
+        const file = inputCsv_(data.fileId);
+        const csv = readAimCsv_(file);
+        const result = filterMeasurements_(csv, data.filters);
+        const reply = {
+          ok: true, originalName: file.getName(),
+          originalRows: csv.measurements.length,
+          invalidWidthRows: result.invalidWidthRows,
+          speedOnlyRows: result.speedOnlyRows,
+          retainedRows: result.rows.length,
+          filters: result.filters
+        };
+        if (!result.rows.length) return customJson_(reply);
+        const suffix = new Date().toISOString().replace(/[:.]/g, "-");
+        const outputName = file.getName().replace(/\.csv$/i, "") +
+          "_custom_" + suffix + "_" + request.nonce.substring(0, 8) + ".csv";
+        const text = [csv.headers, ...result.rows]
+          .map(row => row.map(customEscapeCsv_).join(",")).join("\r\n");
+        const output = DriveApp.getFolderById(CUSTOM_CONFIG.outputFolderId)
+          .createFile(outputName, text, MimeType.CSV);
+        reply.outputName = output.getName();
+        reply.url = output.getUrl();
+        return customJson_(reply);
+      }
+      default: throw new Error("Unknown action.");
+    }
+  } catch (err) {
+    console.error(authorized ? String(err.message || err) : "Rejected bridge request");
+    return customJson_({ok: false, error: authorized ? String(err.message || err) : "Unauthorized request."});
+  }
+}
+
+function verifyBridgeRequest_(req) {
+  const secret = PropertiesService.getScriptProperties().getProperty("FSAE_BRIDGE_SECRET");
+  if (!secret || secret.length < 32 || !req || typeof req.payload !== "string" ||
+      typeof req.nonce !== "string" || !/^[a-f0-9-]{36}$/.test(req.nonce) ||
+      typeof req.signature !== "string" || !/^[a-f0-9]{64}$/.test(req.signature) ||
+      !Number.isInteger(req.ts) || Math.abs(Date.now() / 1000 - req.ts) > 300) {
+    throw new Error("Unauthorized");
+  }
+  const bytes = Utilities.computeHmacSha256Signature(
+    req.ts + "." + req.nonce + "." + req.payload, secret, Utilities.Charset.UTF_8
+  );
+  const expected = bytes.map(b => ((b + 256) % 256).toString(16).padStart(2, "0")).join("");
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ req.signature.charCodeAt(i);
+  if (diff) throw new Error("Unauthorized");
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(2000)) throw new Error("Busy");
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = "fsae_nonce_" + req.nonce;
+    if (cache.get(key)) throw new Error("Replay");
+    cache.put(key, "1", 600);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function customJson_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function listInputCsvs_() {
+  const files = DriveApp.getFolderById(CUSTOM_CONFIG.inputFolderId).getFiles();
+  const result = [];
+  while (files.hasNext()) {
+    const file = files.next();
+    if (!file.isTrashed() && /\.csv$/i.test(file.getName())) {
+      result.push({id: file.getId(), name: file.getName(), modified: file.getLastUpdated().getTime()});
+    }
+  }
+  return result.sort((a, b) => b.modified - a.modified);
+}
+
+function inputCsv_(id) {
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid file selection.");
+  const file = DriveApp.getFileById(id);
+  if (file.isTrashed() || !/\.csv$/i.test(file.getName())) throw new Error("Select an unfiltered CSV.");
+  const parents = file.getParents();
+  let allowed = false;
+  while (parents.hasNext()) if (parents.next().getId() === CUSTOM_CONFIG.inputFolderId) allowed = true;
+  if (!allowed) throw new Error("Selected file is not in the unfiltered data folder.");
+  return file;
+}
+
+function readAimCsv_(file) {
+  const text = file.getBlob().getDataAsString("UTF-8").replace(/^\uFEFF/, "");
+  return parseAimRows_(Utilities.parseCsv(text));
+}
+
+function parseAimRows_(rows) {
+  if (rows.length <= CUSTOM_CONFIG.firstMeasurementIndex) throw new Error("AiM CSV has no measurement rows.");
+  const headers = rows[CUSTOM_CONFIG.headerIndex].map(v => String(v).trim());
+  const repeated = rows[CUSTOM_CONFIG.headerIndex + 1].map(v => String(v).trim());
+  const units = rows[CUSTOM_CONFIG.unitsIndex].map(v => String(v).trim());
+  if (headers.length < 3 || headers.length !== units.length || headers.length !== repeated.length ||
+      headers.some((h, i) => !h || h !== repeated[i]) || new Set(headers).size !== headers.length) {
+    throw new Error("Unexpected AiM header layout or duplicate channel names.");
+  }
+  const speedIndex = headers.indexOf("GPS Speed");
+  if (speedIndex === -1 || units[speedIndex].toLowerCase() !== "mph") {
+    throw new Error("GPS Speed must be present with mph units; other units require explicit conversion.");
+  }
+  return {headers, units, speedIndex,
+    measurements: rows.slice(CUSTOM_CONFIG.firstMeasurementIndex)
+      .filter(row => row.some(v => String(v).trim() !== ""))};
+}
+
+function customNumber_(v) {
+  const s = String(v == null ? "" : v).trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function compareCustom_(left, op, right) {
+  switch (op) {
+    case ">": return left > right;
+    case ">=": return left >= right;
+    case "<": return left < right;
+    case "<=": return left <= right;
+    case "=": return left === right;
+    case "!=": return left !== right;
+    default: throw new Error("Unsupported condition.");
+  }
+}
+
+function filterMeasurements_(csv, rawFilters) {
+  if (!Array.isArray(rawFilters) || rawFilters.length > CUSTOM_CONFIG.maxFilters)
+    throw new Error("Select up to " + CUSTOM_CONFIG.maxFilters + " custom conditions.");
+  const filters = rawFilters.map(f => {
+    if (!f || typeof f.channel !== "string") throw new Error("Invalid channel.");
+    const index = csv.headers.indexOf(f.channel);
+    const value = customNumber_(f.value);
+    if (index < 0 || ![">", ">=", "<", "<=", "=", "!="].includes(f.op) || value === null)
+      throw new Error("Invalid filter for " + f.channel);
+    if (typeof f.unit !== "string" || f.unit !== csv.units[index])
+      throw new Error("Channel units changed. Reopen the filter form.");
+    return {channel: f.channel, unit: csv.units[index], op: f.op, value, index};
+  });
+  let speedOnlyRows = 0, invalidWidthRows = 0;
+  const rows = csv.measurements.filter(row => {
+    if (row.length !== csv.headers.length) { invalidWidthRows++; return false; }
+    const speed = customNumber_(row[csv.speedIndex]);
+    if (speed === null || speed <= CUSTOM_CONFIG.minSpeedMph) return false;
+    speedOnlyRows++;
+    return filters.every(f => {
+      const n = customNumber_(row[f.index]);
+      return n !== null && compareCustom_(n, f.op, f.value);
+    });
+  });
+  return {rows, speedOnlyRows, invalidWidthRows,
+    filters: [{channel: "GPS Speed", unit:"mph", op:">", value:CUSTOM_CONFIG.minSpeedMph},
+      ...filters.map(({index, ...f}) => f)]};
+}
+
+function customEscapeCsv_(value) {
+  const s = String(value == null ? "" : value);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function testCustomDriveAccess() {
+  const inputs = listInputCsvs_();
+  console.log("CSV files found: " + inputs.length);
+  console.log("Output folder: " + DriveApp.getFolderById(CUSTOM_CONFIG.outputFolderId).getName());
+}
+
+function doGet() {
+  return ContentService.createTextOutput(
+    "FSAE Custom Filtering API is online."
+  );
+}
